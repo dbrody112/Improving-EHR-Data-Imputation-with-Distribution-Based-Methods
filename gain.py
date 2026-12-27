@@ -50,23 +50,93 @@ def gain (data_x, gain_parameters):
   '''
   # Define mask matrix
   data_m = 1-np.isnan(data_x)
-  
+
   # System parameters
-  batch_size = 20
+  batch_size = gain_parameters['batch_size']
   hint_rate = gain_parameters['hint_rate']
   alpha = gain_parameters['alpha']
   iterations = gain_parameters['iterations']
   mode = gain_parameters['mode']
+
+  # Validation checkpoint parameters
+  validation_rate = gain_parameters.get('validation_rate', 0.10)
+  checkpoint_interval = gain_parameters.get('checkpoint_interval', 100)
+  validation_seed = gain_parameters.get('validation_seed', 42)
+
+  if not 0 < validation_rate < 1:
+      raise ValueError("validation_rate must be between 0 and 1.")
+
+  if checkpoint_interval < 1:
+      raise ValueError("checkpoint_interval must be positive.")
   
   # Other parameters
   no, dim = data_x.shape
   
   # Hidden state dimensions
   h_dim = int(dim)
+
+  # Create a fixed validation mask from observed values
+  rng = np.random.default_rng(validation_seed)
+
+  observed_positions = np.argwhere(~np.isnan(data_x))
+
+  n_validation = max(
+      1,
+      int(len(observed_positions) * validation_rate)
+  )
+
+  selected = rng.choice(
+      len(observed_positions),
+      size=n_validation,
+      replace=False
+  )
+
+  validation_positions = observed_positions[selected]
+
+  validation_mask = np.zeros(data_x.shape, dtype=bool)
+
+  validation_mask[
+      validation_positions[:, 0],
+      validation_positions[:, 1]
+  ] = True
+
+  # Preserve validation ground truth
+  validation_truth = data_x[validation_mask].copy()
+
+  # Hide validation entries during training
+  training_data = data_x.copy()
+  training_data[validation_mask] = np.nan
+
+  # Training mask
+  training_m = 1 - np.isnan(training_data)
   
   # Normalization
-  norm_data, norm_parameters = normalization(data_x)
-  norm_data_x = np.nan_to_num(norm_data, 0)
+  norm_data, norm_parameters = normalization(training_data)
+
+  print("\n--- NORMALIZATION CHECK ---")
+
+  print("Input NaNs:", np.isnan(data_x).sum())
+  print("Input infinities:", np.isinf(data_x).sum())
+
+  print("Normalized NaNs:", np.isnan(norm_data).sum())
+  print("Normalized infinities:", np.isinf(norm_data).sum())
+
+  print("NaN minimum parameters:",
+        np.isnan(norm_parameters['min_val']).sum())
+
+  print("NaN maximum parameters:",
+        np.isnan(norm_parameters['max_val']).sum())
+
+  print("All-missing columns:",
+        np.where(np.isnan(data_x).all(axis=0))[0])
+
+  print("---------------------------\n")
+  norm_data_x = np.nan_to_num(
+    norm_data,
+    nan=0.0,
+    posinf=0.0,
+    neginf=0.0
+)
   
   ## GAIN architecture   
   # Input placeholders
@@ -172,6 +242,66 @@ def gain (data_x, gain_parameters):
   ## Iterations
   sess = tf.Session()
   sess.run(tf.global_variables_initializer())
+
+  # Best checkpoint tracking
+  best_validation_nrmse = np.inf
+  best_iteration = -1
+  best_weights = None
+
+  # Save all TensorFlow variables, including optimizer state
+  checkpoint_variables = tf.global_variables()
+
+  # Fixed validation noise
+  validation_noise = rng.uniform(
+      0.0,
+      0.01,
+      size=(no, dim)
+  )
+
+  def calculate_validation_nrmse(predictions):
+      """
+      Calculate mean feature-level NRMSE using only
+      artificially hidden validation entries.
+      """
+
+      feature_scores = []
+
+      for col in range(dim):
+
+          mask = validation_mask[:, col]
+
+          if not np.any(mask):
+              continue
+
+          truth = data_x[mask, col]
+          predicted = predictions[mask, col]
+
+          observed = training_data[
+              ~np.isnan(training_data[:, col]),
+              col
+          ]
+
+          if len(observed) < 2:
+              continue
+
+          feature_range = np.max(observed) - np.min(observed)
+
+          if feature_range <= 0:
+              continue
+
+          rmse = np.sqrt(
+              np.mean((predicted - truth) ** 2)
+          )
+
+          score = rmse / feature_range
+
+          if np.isfinite(score):
+              feature_scores.append(score)
+
+      if not feature_scores:
+          return np.inf
+
+      return float(np.mean(feature_scores))
    
   # Start Iterations
   for it in tqdm(range(iterations)):    
@@ -180,7 +310,7 @@ def gain (data_x, gain_parameters):
     
     batch_idx = sample_batch_index(no, batch_size)
     X_mb = norm_data_x[batch_idx, :]  
-    M_mb = data_m[batch_idx, :] 
+    M_mb = training_m[batch_idx, :]
     
     # Sample random vectors  
     Z_mb = uniform_sampler(0, 0.01, batch_size, dim) 
@@ -196,21 +326,140 @@ def gain (data_x, gain_parameters):
     _, G_loss_curr, MSE_loss_curr = \
     sess.run([G_solver, G_loss_temp, MSE_loss],
              feed_dict = {X: X_mb, M: M_mb, H: H_mb})
-            
+    # Stop if training becomes numerically unstable
+    if not np.all(
+        np.isfinite([D_loss_curr, G_loss_curr, MSE_loss_curr])
+    ):
+        print(
+            f"Non-finite loss detected at iteration {it + 1}.",
+            flush=True
+        )
+        break
+
+    # Evaluate checkpoints periodically
+    if (
+        (it + 1) % checkpoint_interval == 0
+        or it == iterations - 1
+    ):
+
+        validation_input = (
+            training_m * norm_data_x
+            + (1 - training_m) * validation_noise
+        )
+
+        predictions = sess.run(
+            G_sample,
+            feed_dict={
+                X: validation_input,
+                M: training_m
+            }
+        )
+
+        if np.all(np.isfinite(predictions)):
+
+            predictions = renormalization(
+                predictions,
+                norm_parameters
+            )
+
+            validation_nrmse = calculate_validation_nrmse(
+                predictions
+            )
+
+            if validation_nrmse < best_validation_nrmse:
+
+                best_validation_nrmse = validation_nrmse
+                best_iteration = it + 1
+
+                best_weights = sess.run(
+                    checkpoint_variables
+                )
+
+                print(
+                    f"New best checkpoint: "
+                    f"iteration={best_iteration}, "
+                    f"validation NRMSE={best_validation_nrmse:.6f}",
+                    flush=True
+                )
+
+        if (it + 1) % 1000 == 0:
+            print(
+                f"Iteration {it + 1}: "
+                f"D_loss={D_loss_curr:.6f}, "
+                f"G_loss={G_loss_curr:.6f}, "
+                f"MSE={MSE_loss_curr:.6f}, "
+                f"Best NRMSE={best_validation_nrmse:.6f}",
+                flush=True
+            )
+
+  # Restore the best validation checkpoint
+  if best_weights is None:
+      sess.close()
+      raise RuntimeError(
+          "GAIN failed to produce a valid checkpoint."
+      )
+
+  print("\n--- Restoring Best GAIN Checkpoint ---")
+  print("Best iteration:", best_iteration)
+  print("Best validation NRMSE:", best_validation_nrmse)
+
+  # Restore saved TensorFlow variables
+  restore_ops = [
+      variable.assign(value)
+      for variable, value in zip(
+          checkpoint_variables,
+          best_weights
+      )
+  ]
+
+  sess.run(restore_ops)
+
+  print("Best checkpoint restored successfully.")
   ## Return imputed data      
   Z_mb = uniform_sampler(0, 0.01, no, dim) 
   M_mb = data_m
-  X_mb = norm_data_x          
+  original_norm_data, _ = normalization(
+    data_x,
+    norm_parameters
+  )
+
+  original_norm_data = np.nan_to_num(
+      original_norm_data,
+      nan=0.0,
+      posinf=0.0,
+      neginf=0.0
+  )
+
+  X_mb = original_norm_data    
   X_mb = M_mb * X_mb + (1-M_mb) * Z_mb 
       
   imputed_data = sess.run([G_sample], feed_dict = {X: X_mb, M: M_mb})[0]
+
+  print("Restored generator NaNs:", np.isnan(imputed_data).sum())
+  print("Restored generator Infs:", np.isinf(imputed_data).sum())
   
-  imputed_data = data_m * norm_data_x + (1-data_m) * imputed_data
+  imputed_data = (
+    data_m * original_norm_data
+    + (1-data_m) * imputed_data
+)
+
+  print("After rounding NaNs:", np.isnan(imputed_data).sum())
+  print("After rounding Infs:", np.isinf(imputed_data).sum())
   
   # Renormalization
   imputed_data = renormalization(imputed_data, norm_parameters)  
+
+  print("After renormalization NaNs:", np.isnan(imputed_data).sum())
+  print("After renormalization Infs:", np.isinf(imputed_data).sum())
   
   # Rounding
   imputed_data = rounding(imputed_data, data_x)  
           
+  sess.close()
+
+  if not np.all(np.isfinite(imputed_data)):
+      raise RuntimeError(
+          "GAIN produced invalid values after checkpoint restoration."
+      )
+
   return imputed_data

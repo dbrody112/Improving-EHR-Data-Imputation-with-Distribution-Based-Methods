@@ -145,38 +145,68 @@ def objective(params, n_folds = N_FOLDS):
 
 
 def evaluate_gain(method, X_test, y_test, X_train):
-    #splitting train and test to create a v
-        gain_mode = "Normal"
-        
-        if(method == 'MIM-GAIN'):
-            gain_mode = 'MIM'
-        
-        space = {
-            'alpha' : hp.choice('alpha',[0.1, 0.5,1,2,10]), #choices used in paper (gain)
-            'hint_rate' : hp.uniform('hint_rate',0,1),
-            'mode' : gain_mode,
-            'X_test' : X_test,
-            'y_test' : y_test
-            
-            
-            }
-        
-        tpe_algorithm = tpe.suggest
-        bayes_trials = Trials()
-        best = fmin(fn = objective, space = space, algo = tpe.suggest, max_evals = MAX_EVALS, trials = bayes_trials)
-        
-        print(best)
-        
-        
-        gain_parameters = {'batch_size': 100,
-                     'hint_rate': best['hint_rate'],
-                     'alpha': best['alpha'],
-                     'iterations': 10000,
-                     'mode' : gain_mode}
-        
-        imputed_data_x = gain(np.array(X_train), gain_parameters)
-        
-        return imputed_data_x
+
+    gain_mode = "MIM" if method == "MIM-GAIN" else "Normal"
+
+    alpha_choices = [0.1, 0.5, 1, 2, 10]
+
+    space = {
+        "alpha": hp.choice("alpha", alpha_choices),
+        "hint_rate": hp.uniform("hint_rate", 0, 1),
+        "mode": gain_mode,
+        "X_test": X_test,
+        "y_test": y_test
+    }
+
+    bayes_trials = Trials()
+
+    best = fmin(
+        fn=objective,
+        space=space,
+        algo=tpe.suggest,
+        max_evals=MAX_EVALS,
+        trials=bayes_trials
+    )
+
+    best_alpha = alpha_choices[int(best["alpha"])]
+    best_hint_rate = float(best["hint_rate"])
+
+    print("\n--- Best GAIN Hyperparameters ---")
+    print("Alpha:", best_alpha)
+    print("Hint rate:", best_hint_rate)
+    print("Mode:", gain_mode)
+
+    gain_parameters = {
+        "batch_size": 100,
+        "hint_rate": best_hint_rate,
+        "alpha": best_alpha,
+        "iterations": 10000,
+        "mode": gain_mode,
+
+        # Validation-based checkpointing
+        "validation_rate": 0.10,
+        "checkpoint_interval": 100,
+        "validation_seed": 42
+    }
+
+    imputed_data_x = gain(
+        np.asarray(X_train, dtype=float),
+        gain_parameters
+    )
+
+    # Validate GAIN output
+    if not np.all(np.isfinite(imputed_data_x)):
+        raise ValueError(
+            "GAIN returned NaN or infinite values. "
+            "No valid imputation was produced."
+        )
+
+    print("\n--- Final GAIN Output ---")
+    print("Shape:", imputed_data_x.shape)
+    print("NaNs:", np.isnan(imputed_data_x).sum())
+    print("Infinite values:", np.isinf(imputed_data_x).sum())
+
+    return imputed_data_x
     
 def evaluate_mean(X_train):
     data = pd.DataFrame(X_train)
@@ -190,13 +220,16 @@ def evaluate_mean(X_train):
 def evaluate_median(X_train):
     data = pd.DataFrame(X_train)
     imputed_data_x = data.copy()
+
     for col in data.columns:
-            
-        imputed_data_x[col].fillna(data[col].median(), inplace = True)
-            
-    imputed_data_x = imputed_data_x.values
+        median_value = data[col].median()
+        imputed_data_x[col] = imputed_data_x[col].fillna(median_value)
     
-    return imputed_data_x
+    print("NaNs before:", data.isna().sum().sum())
+    print("NaNs after:", imputed_data_x.isna().sum().sum())
+    print("All-missing columns:", data.columns[data.isna().all()].tolist())
+
+    return imputed_data_x.values
 
 
 def evaluate(X_train,
@@ -211,7 +244,9 @@ def evaluate(X_train,
              hint_rate_vals = None,
              alpha_vals = None,
              target = None,
-             method_by_col = None):
+             method_by_col = None,
+             imputed_data_gain = None,
+             imputed_data_median = None):
     
     '''
     
@@ -239,35 +274,62 @@ def evaluate(X_train,
     trials_df = []
     
     #allowing for if method  = GAIN
-    
-    if(method == 'GAIN' or method == 'MIM-GAIN'):
-        imputed_data_x = evaluate_gain(method, X_test, y_test, X_train)
-    
-    elif(method == 'mean'):
+
+    if method == 'GAIN':
+        if imputed_data_gain is not None:
+            imputed_data_x = imputed_data_gain
+        else:
+            imputed_data_x = evaluate_gain(
+                'GAIN', X_test, y_test, X_train
+            )
+
+    elif method == 'MIM-GAIN':
+        imputed_data_x = evaluate_gain(
+            'MIM-GAIN', X_test, y_test, X_train
+        )
+
+    elif method == 'mean':
         imputed_data_x = evaluate_mean(X_train)
-        
-        
-    elif(method == 'median'):
-        imputed_data_x = evaluate_median(X_train)
-        
-    elif(method == 'combination'):
-        imputed_data_gain = evaluate_gain('GAIN', X_test, y_test, X_train)
-        
-        imputed_data_median = evaluate_median(X_train)
-       
-        
-        
-        col_length = np.shape(imputed_data_median)[1]
-        imputed_data_x = np.zeros(np.shape(imputed_data_median))
+
+    elif method == 'median':
+        if imputed_data_median is not None:
+            imputed_data_x = imputed_data_median
+        else:
+            imputed_data_x = evaluate_median(X_train)
+
+    elif method == 'combination':
+
+        if imputed_data_gain is None:
+            imputed_data_gain = evaluate_gain(
+                'GAIN', X_test, y_test, X_train
+            )
+
+        if imputed_data_median is None:
+            imputed_data_median = evaluate_median(X_train)
+
+        col_length = imputed_data_median.shape[1]
+
+        if method_by_col is None or len(method_by_col) != col_length:
+            raise ValueError(
+                "method_by_col must contain one selection per feature."
+            )
+
+        imputed_data_x = np.zeros_like(
+            imputed_data_median, dtype=float
+        )
+
         for i in range(col_length):
-            if(method_by_col[i]== 0):
-                imputed_data_x[:,i] = imputed_data_gain[:,i]
-            elif(method_by_col[i]== 1):
-                imputed_data_x[:,i] = imputed_data_median[:,i]
-            
-            
-                
-                
+
+            if method_by_col[i] == 0:
+                imputed_data_x[:, i] = imputed_data_gain[:, i]
+
+            elif method_by_col[i] == 1:
+                imputed_data_x[:, i] = imputed_data_median[:, i]
+
+            else:
+                raise ValueError(
+                    f"Invalid imputer selection for feature {i}"
+                )
         
     sns.set(rc={'figure.figsize':(13,9)})
         
@@ -277,7 +339,7 @@ def evaluate(X_train,
     corr_real = pd.DataFrame((y_train)).corr()
     corr_diff = abs(corr_est-corr_real)
     
-    mse_corr = np.round_(np.mean((corr_est.values-corr_real.values)**2),3)
+    mse_corr = np.round(np.mean((corr_est.values-corr_real.values)**2),3)
     
     sns.heatmap(corr_real, ax = axes[0])
     axes[0].set_title("ground truth", fontsize = 20)
@@ -290,13 +352,13 @@ def evaluate(X_train,
     
     fig.suptitle(f'Correlation Differences b/w Estimate and Ground Truth : Missing Rate = {missing_rate}, Missingness = {missingness}', fontsize = 20)
     
-    path = r'C:\Users\potat\Downloads\mimic-lstm-master\mimic-lstm-master\toy_dataset_experiments'
+    path = r'C:\Users\dbrod\Downloads\toy_dataset_experiments'
     
    
     if not(os.path.isdir(path)):
         os.mkdir(path)
     
-    path = r'C:\Users\potat\Downloads\mimic-lstm-master\mimic-lstm-master\toy_dataset_experiments\corr'
+    path = r'C:\Users\dbrod\Downloads\toy_dataset_experiments\corr'
     
     if not(os.path.isdir(path)):
         os.mkdir(path)
@@ -371,6 +433,20 @@ def evaluate(X_train,
     #instantiate the model
     log_regression = LogisticRegression()
 
+    print("\n--- Logistic Regression Input Check ---")
+
+    print("X_train_2 shape:", np.shape(X_train_2))
+
+    X = np.asarray(X_train_2, dtype=float)
+
+    print("Total NaNs:", np.isnan(X).sum())
+    print("Total infinite values:", np.isinf(X).sum())
+
+    print("Columns containing NaNs:",
+        np.where(np.isnan(X).any(axis=0))[0])
+
+    print("---------------------------------------\n")
+
     #fit the model using the training data
     log_regression.fit(X_train_2,y_train_2)
     
@@ -433,37 +509,82 @@ def evaluate_over_methods(methods,
                                                             indices,
                                                             test_size=0.3, 
                                                             random_state=42)
-    
     method_by_col = []
     idxs = []
-    
-    if(np.any(current_features) == True):
+
+    if current_features is not None and len(current_features) > 0:
+
+        if prev_columnwize_squared_errors is None or prev_methods is None:
+            raise ValueError(
+                "Reference errors and methods are required for Combination."
+            )
+
+        # Standardize each feature independently.
         scaler = StandardScaler()
-        col_X_train = [X_train[:,i] for i in range(np.shape(X_train)[1])]
-        
-        col_X_train_edited = [np.reshape(scaler.fit_transform(np.reshape(x[~np.isnan(x)], (-1,1))), (1,-1)).squeeze() for x in col_X_train]
-        current_features_edited = [np.reshape(scaler.fit_transform(np.reshape(x[~np.isnan(x)], (-1,1))), (1,-1)).squeeze() for x in current_features]
-        
-        for test_train in col_X_train_edited:
-            #diff_from_norm_train = np.sum(list(kstest(test_train, 'norm')))
-            #diff_from_norm_curr = [np.sum(list(kstest(x, 'norm'))) for x in current_features_edited]
-            print(current_features_edited[0][0])
-            print(test_train[0])
-            print(np.shape(current_features_edited[0]))
-            print(np.shape(test_train))
-            err = [list(anderson_ksamp([test_train,x]))[0] for x in current_features_edited]
-            minimum = np.min(err)
-            
-            idxs.append(np.where(err == minimum))
-        print(idxs)
-        for idx in idxs:
-           
-            print(np.shape((prev_columnwize_squared_errors)))
-            
-            method_squared_errs = [prev_columnwize_squared_errors[i][idx] for i in range(len(prev_methods))]
-            print(idx)
-            
-            method_by_col.append(np.argmax(method_squared_errs))
+
+        col_X_train = [
+            X_train[:, i]
+            for i in range(X_train.shape[1])
+        ]
+
+        col_X_train_edited = [
+            scaler.fit_transform(
+                x[~np.isnan(x)].reshape(-1, 1)
+            ).ravel()
+            for x in col_X_train
+        ]
+
+        current_features_edited = [
+            scaler.fit_transform(
+                np.asarray(x)[~np.isnan(x)].reshape(-1, 1)
+            ).ravel()
+            for x in current_features
+        ]
+
+        # Identify the closest reference distribution.
+        for target_feature in col_X_train_edited:
+
+            statistics = [
+                anderson_ksamp(
+                    [target_feature, reference_feature]
+                ).statistic
+                for reference_feature in current_features_edited
+            ]
+
+            matched_idx = int(np.argmin(statistics))
+
+            idxs.append(matched_idx)
+
+        # Select the imputer with the lowest reference error.
+        reference_errors = np.asarray(
+            prev_columnwize_squared_errors,
+            dtype=float
+        )
+
+        if reference_errors.shape != (
+            len(prev_methods),
+            len(current_features)
+        ):
+            raise ValueError(
+                f"Unexpected reference error shape: "
+                f"{reference_errors.shape}. Expected "
+                f"({len(prev_methods)}, {len(current_features)})."
+            )
+
+        for matched_idx in idxs:
+
+            errors = reference_errors[:, matched_idx]
+
+            selected_method = int(np.nanargmin(errors))
+
+            method_by_col.append(selected_method)
+
+        print("Matched reference features:", idxs)
+        print("Selected imputer indices:", method_by_col)
+        print(
+            "Selected imputers:",
+            [prev_methods[i] for i in method_by_col]
+        )
         print(method_by_col)
     
         
@@ -471,47 +592,99 @@ def evaluate_over_methods(methods,
                 
     
     for method in methods:
-        print(" ")
-        print(method)
-        nrmse_trial = []
-        fpr_trial = []
-        tpr_trial = []
-        auroc_trial = []
-        
-        
-        for j in range(trials):
-            print(" ")
-            print(f'trial # {j}')
-            nrmse,fpr,tpr, auroc, trials_df, squared_errors = evaluate(X_train, 
-                                                                       X_test, 
-                                                                       y_train, 
-                                                                       y_test, 
-                                                                       missing_rate = missing_rate, 
-                                                                       missingness = missingness_type,
-                                                                       trial_num = j+1,
-                                                                       dataset_name= dataset_name,
-                                                                       method = method, 
-                                                                       hint_rate_vals = hint_rate_vals,
-                                                                       alpha_vals = alpha_vals, 
-                                                                       target = target[indices_train],
-                                                                       method_by_col = method_by_col)
-            nrmse_trial.append(nrmse)
-            fpr_trial.append(fpr)
-            tpr_trial.append(tpr)
-            auroc_trial.append(auroc)
+            results_by_method = {
+        method: {
+            "nrmse": [],
+            "fpr": [],
+            "tpr": [],
+            "auroc": []
+        }
+        for method in methods
+    }
+
+    for j in range(trials):
+
+        print(f"\nTrial {j + 1}/{trials}")
+
+        # Generate shared predictions once per trial.
+        imputed_data_gain = None
+        imputed_data_median = None
+
+        if 'GAIN' in methods or 'combination' in methods:
+            imputed_data_gain = evaluate_gain(
+                'GAIN', X_test, y_test, X_train
+            )
+
+        if 'median' in methods or 'combination' in methods:
+            imputed_data_median = evaluate_median(X_train)
+
+        for method in methods:
+
+            print(f"Evaluating {method}")
+
+            nrmse, fpr, tpr, auroc, trials_df, squared_errors = evaluate(
+                X_train,
+                X_test,
+                y_train,
+                y_test,
+                missing_rate=missing_rate,
+                missingness=missingness_type,
+                trial_num=j + 1,
+                dataset_name=dataset_name,
+                method=method,
+                hint_rate_vals=hint_rate_vals,
+                alpha_vals=alpha_vals,
+                target=target[indices_train],
+                method_by_col=method_by_col,
+                imputed_data_gain=imputed_data_gain,
+                imputed_data_median=imputed_data_median
+            )
+
+            results_by_method[method]["nrmse"].append(nrmse)
+            results_by_method[method]["fpr"].append(fpr)
+            results_by_method[method]["tpr"].append(tpr)
+            results_by_method[method]["auroc"].append(auroc)
+
             trial_results.append(trials_df)
             columnwise_squared_errs.append(squared_errors)
-            #print(trials_df[0] - trials_df[1])
-        nrmses.append([method, np.mean(nrmse_trial), np.std(nrmse_trial), trials])
-        fprs.append([method, np.mean(fpr_trial,axis = 0), np.std(fpr_trial, axis = 0), trials])
-        tprs.append([method, np.mean(tpr_trial,axis = 0), np.std(tpr_trial, axis = 0), trials])
-        aurocs.append([method, np.mean(auroc_trial,axis = 0), np.std(auroc_trial, axis = 0), trials])
+
+    for method in methods:
+
+        result = results_by_method[method]
+
+        nrmses.append([
+            method,
+            np.mean(result["nrmse"]),
+            np.std(result["nrmse"]),
+            trials
+        ])
+
+        fprs.append([
+            method,
+            np.mean(result["fpr"], axis=0),
+            np.std(result["fpr"], axis=0),
+            trials
+        ])
+
+        tprs.append([
+            method,
+            np.mean(result["tpr"], axis=0),
+            np.std(result["tpr"], axis=0),
+            trials
+        ])
+
+        aurocs.append([
+            method,
+            np.mean(result["auroc"]),
+            np.std(result["auroc"]),
+            trials
+        ])
     num_columns = len(trial_results[0])
     
     
     for col in range(num_columns):
         fig,axes = plt.subplots(1,2)
-        if(np.any(current_features) == True):
+        if current_features is not None and len(current_features) > 0:
             fig,axes = plt.subplots(1,3)
         hist_data = [trial_results[i][col] for i in range(len(methods))]
         method_squared_errs = [columnwise_squared_errs[i][col] for i in range(len(methods))]
@@ -519,10 +692,10 @@ def evaluate_over_methods(methods,
         axes[0].set_title('true distribution (red = X_train)')
         axes[0].hist(X_train[:,col], alpha = 1, color = 'red')
         for idx in range(len(hist_data)):
-            squared_err = np.round_(method_squared_errs[idx],3)
+            squared_err = np.round(method_squared_errs[idx],3)
             
             if(methods[idx] == 'median' or methods[idx] == 'mean'):
-                val = np.round_(hist_data[idx][0], 3)
+                val = np.round(hist_data[idx][0], 3)
                 axes[1].hist(hist_data[idx], label = f'{methods[idx]} : {val} w/ err : {squared_err}', alpha = 0)
             elif(methods[idx] == 'combination'):
                 combination_method = prev_methods[method_by_col[col]]
@@ -531,7 +704,7 @@ def evaluate_over_methods(methods,
                 axes[1].hist(hist_data[idx], label = f'{methods[idx]} w/ err : {squared_err}', alpha = 0.5)
         axes[1].legend()
         fig.suptitle(f'column {col} under missingness_type {missingness_type} ', fontsize=12)
-        if(np.any(current_features) == True):
+        if current_features is not None and len(current_features) > 0:
             matched_idx = idxs[col]
             axes[2].hist(y_train[:,col], alpha = 0.75)
             axes[2].hist(np.reshape(current_features[matched_idx], (-1,1)), alpha = 1, color = 'red')
@@ -540,23 +713,23 @@ def evaluate_over_methods(methods,
         
         
              
-        path = r'C:\Users\potat\Downloads\mimic-lstm-master\mimic-lstm-master\toy_dataset_experiments'
+        path = r'C:\Users\dbrod\Downloads\toy_dataset_experiments'
     
-        if(np.any(current_features) == True):
+        if current_features is not None and len(current_features) > 0:
             
-            path = r'C:\Users\potat\Downloads\mimic-lstm-master\mimic-lstm-master\toy_dataset_experiments\combination'
+            path = r'C:\Users\dbrod\Downloads\toy_dataset_experiments\combination'
             
             if not(os.path.isdir(path)):
                 os.mkdir(path)
             
-            path = r'C:\Users\potat\Downloads\mimic-lstm-master\mimic-lstm-master\toy_dataset_experiments\combination/hist'
+            path = r'C:\Users\dbrod\Downloads\toy_dataset_experiments\combination/hist'
         
         else:
             
             if not(os.path.isdir(path)):
                 os.mkdir(path)
             
-            path = r'C:\Users\potat\Downloads\mimic-lstm-master\mimic-lstm-master\toy_dataset_experiments\hist'
+            path = r'C:\Users\dbrod\Downloads\toy_dataset_experiments\hist'
     
         if not(os.path.isdir(path)):
             os.mkdir(path)

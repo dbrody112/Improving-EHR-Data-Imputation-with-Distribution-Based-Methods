@@ -24,6 +24,14 @@ from uci_helper import generate_mcar_mar_mnar, convert_to_mcar, convert_to_mar, 
 from testing_utils import evaluate_over_methods
 from sklearn.preprocessing import MinMaxScaler
 from scipy.stats import kstest
+import pickle
+
+import random
+
+SEED = 42
+
+random.seed(SEED)
+np.random.seed(SEED)
 
 print(os.getcwd() + "\data\toy_datasets\mnar_toy_data.csv")
 
@@ -131,7 +139,7 @@ def evaluate_over_missingness(methods,
           
           current_features = []
           current_columnwise_errs = []
-          if(np.any(prev_features) == True and not(prev_lookup_table.empty) == True):
+          if prev_features is not None and prev_lookup_table is not None and not prev_lookup_table.empty:
               split_missing_type = str(missing_type).split()[0]
               print(split_missing_type.split())
               print(prev_lookup_table)
@@ -208,13 +216,13 @@ prev_lookup_table = pd.DataFrame({'missingness' : lookup_table[:,0], 'missing_ty
 prev_lookup_table['missingness'] = prev_lookup_table['missingness'].astype(float)
 
 extra_lookup_table, extra_nrmses_over_vals, extra_fprs_over_vals, extra_tprs_over_vals, extra_aurocs_over_vals, extra_intercept_pcts_over_vals, extra_data_over_vals, extra_columnwize_squared_errors_over_vals = evaluate_over_missingness(["combination","GAIN", "median"], 
-                                                                                           spam.drop(target_col_spam,axis = 1), 1, 
+                                                                                           messidor.drop(target_col_mess,axis = 1), 1, 
                           hint_rate_vals, 
                           alpha_vals, 
                           [0.8],
                           ['EHR_0.2_0.8', 'EHR_0.5_0.5', 'EHR_0.8_0.2'],
-                          'spam',
-                          spam[target_col_spam].values,
+                          'messidor',
+                          messidor[target_col_mess].values,
                           prev_features = data_over_vals,
                           prev_lookup_table = prev_lookup_table,
                           prev_methods = prev_methods,
@@ -227,5 +235,25 @@ extra_lookup_table, extra_nrmses_over_vals, extra_fprs_over_vals, extra_tprs_ove
 #nrmses_mcar, aucs_mcar, val = evaluate_over_methods(["MIM-GAIN","GAIN","mean","median"], mcar_toy_dataset.iloc[:,1:],2, 'MCAR', hint_rate_vals, alpha_vals)
         
 #sensitive to hyperparameter tuning
+
+results = {
+    "reference_dataset": "credit_card",
+    "target_dataset": "messidor",
+    "missingness": 0.8,
+    "missing_types": [
+        "EHR_0.2_0.8",
+        "EHR_0.5_0.5",
+        "EHR_0.8_0.2"
+    ],
+    "methods": ["combination", "GAIN", "median"],
+    "nrmses": extra_nrmses_over_vals,
+    "aurocs": extra_aurocs_over_vals,
+    "columnwise_errors": extra_columnwize_squared_errors_over_vals
+}
+
+with open("distribution_imputation_results.pkl", "wb") as f:
+    pickle.dump(results, f)
+
+print("Experimental results saved.")
 
 
