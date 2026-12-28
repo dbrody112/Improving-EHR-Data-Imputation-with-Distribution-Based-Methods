@@ -1,0 +1,10 @@
+boto3
+numpy
+pandas
+scipy
+scikit-learn
+tensorflow==2.22.1
+hyperopt
+tqdm
+matplotlib
+seaborn

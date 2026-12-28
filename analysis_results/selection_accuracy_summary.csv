@@ -1,0 +1,7 @@
+Direction,Missingness Type,Selection Accuracy,Correct,Evaluated,Ties,Invalid,Ambiguous
+Credit Card → Messidor,EHR_0.2_0.8,0.625,10,16,3,0,0
+Credit Card → Messidor,EHR_0.5_0.5,0.47058823529411764,8,17,2,0,0
+Credit Card → Messidor,EHR_0.8_0.2,0.5,9,18,1,0,0
+Messidor → Credit Card,EHR_0.2_0.8,0.7142857142857143,15,21,2,0,0
+Messidor → Credit Card,EHR_0.5_0.5,0.5454545454545454,12,22,1,0,0
+Messidor → Credit Card,EHR_0.8_0.2,0.2727272727272727,6,22,1,0,0
