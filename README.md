@@ -43,8 +43,6 @@ The reference and target roles are reversed to examine both transfer directions,
 
 ![AUROC: Messidor to Credit Card](analysis_results/auroc_Messidor_to_Credit_Card.png)
 
-*Place the two generated AUROC figures at the paths above to display them in GitHub.*
-
 The candidate imputers showed limited feature-level complementarity in these experiments. More complementary candidate methods could offer additional opportunities for selection gains, but this remains a hypothesis for future evaluation. These single-trial results are descriptive, not evidence of statistical significance.
 
 ### Additional analyses
@@ -74,13 +72,14 @@ The oracle is a retrospective benchmark that uses ground-truth errors; it is not
 
 ## Running the experiments
 
-The distributed workflow uses **AWS Lambda**, **Amazon ECR**, and **Amazon S3**. Each Lambda accepts a base S3 directory, dataset name, target column, missingness rate, MAR/MNAR assignment ratios, and seed. The target Lambda additionally accepts the corresponding reference-results S3 URI.
+The distributed workflow uses **AWS Lambda**, **Amazon ECR**, **Docker Desktop**, and **Amazon S3**. Each Lambda accepts a base S3 directory, dataset name, target column, missingness rate, MAR/MNAR assignment ratios, and seed. The target Lambda additionally accepts the corresponding reference-results S3 URI.
 
 1. Configure AWS credentials with permissions for Lambda invocation and the relevant S3 prefixes.
 2. Upload the benchmark CSV files under the chosen `base_dir/datasets/` prefix.
-3. Build and deploy the reference and target Lambda container images (see their respective `Dockerfile` files).
-4. Update the dataset names, target columns, S3 base directory, and configuration values in `run_parallel_experiments.py`.
-5. Run the orchestration and analysis scripts:
+3. Open Docker Desktop.
+4. Build and deploy the reference and target Lambda container images (see their respective `Dockerfile` files).
+5. Update the dataset names, target columns, S3 base directory, and configuration values in `run_parallel_experiments.py`.
+6. Run the orchestration and analysis scripts:
 
 ```bash
 python run_parallel_experiments.py
